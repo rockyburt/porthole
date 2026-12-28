@@ -1,0 +1,14 @@
+[Unit]
+Description=Porthole, the Home Assistant companion agent
+Documentation=https://github.com/rockyburt/porthole
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/porthole run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

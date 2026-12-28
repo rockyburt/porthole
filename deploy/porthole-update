@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""porthole-update: installs Porthole's newest build-<commit> release on this machine.
+
+Run by the systemd user timer porthole-update.timer every 5 minutes. It asks GitHub for the latest
+release; when that isn't the installed one it downloads porthole-x86_64-linux.tar.gz, checks it against
+its .sha256, checks the binary's libraries all resolve, and installs into ~/.local:
+
+  ~/.local/bin/porthole                                     (swapped in with a rename)
+  ~/.local/share/porthole/porthole-update                   (this script: it updates itself)
+  ~/.config/systemd/user/porthole-update.{service,timer}
+  ~/.config/systemd/user/porthole.service                   (the agent)
+
+and, where `install.sh --with-gui` left ~/.config/porthole/with-gui, the window from
+porthole-gtk-x86_64-linux.tar.gz (checked the same way, its libraries too):
+
+  ~/.local/bin/porthole-gtk
+  ~/.local/share/applications/com.burtsresidence.Porthole.desktop   (Exec set to the binary's path)
+  ~/.local/share/icons/hicolor/scalable/apps/com.burtsresidence.Porthole.svg
+
+then restarts porthole.service if it's running, so the agent runs the new binary.
+
+What happened goes to the journal. Where ~/.config/porthole/report-to holds the address of a Loki server
+(http://host:3100), each run also reports there, as logfmt lines labelled
+{job="desktop-update", app="porthole", host}: event=installed, event=failed or event=checked, with
+version= (the release's tag, build-<commit>) and, on installed and failed, release= (its title,
+<version>+<commit>). While it can't be reached the lines are kept and sent on a later run.
+
+The releases are read without signing in. A GitHub token in ~/.config/porthole/github-token (fine-grained,
+Contents: read) is used if there is one, which a private repository needs. Standard library only.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+REPO = "rockyburt/porthole"
+ASSET = "porthole-x86_64-linux.tar.gz"
+# The optional window, installed only where `install.sh --with-gui` left WITH_GUI_FILE.
+GUI_ASSET = "porthole-gtk-x86_64-linux.tar.gz"
+HOME = os.path.expanduser("~")
+CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "porthole")
+TOKEN_FILE = os.path.join(CONFIG, "porthole", "github-token")
+WITH_GUI_FILE = os.path.join(CONFIG, "porthole", "with-gui")
+REPORT_TO_FILE = os.path.join(CONFIG, "porthole", "report-to")
+INSTALLED_FILE = os.path.join(STATE, "installed")
+UNSENT_FILE = os.path.join(STATE, "unsent.jsonl")
+FAILED_FILE = os.path.join(STATE, "failed")
+# Reports kept while the server can't be reached: the newest this many (a week of checks is ~2,000).
+UNSENT_MAX = 2000
+# Where each file in the tarball's porthole/ goes.
+PLACES = {
+    "bin/porthole": os.path.join(HOME, ".local", "bin", "porthole"),
+    "share/porthole/porthole-update": os.path.join(DATA, "porthole", "porthole-update"),
+    "share/systemd/user/porthole-update.service": os.path.join(CONFIG, "systemd", "user", "porthole-update.service"),
+    "share/systemd/user/porthole-update.timer": os.path.join(CONFIG, "systemd", "user", "porthole-update.timer"),
+    "share/systemd/user/porthole.service": os.path.join(CONFIG, "systemd", "user", "porthole.service"),
+}
+
+
+class Failed(Exception):
+    """An install that went wrong; reported as event=failed."""
+
+
+def logfmt(fields):
+    out = []
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        value = str(value)
+        if any(c in value for c in ' "='):
+            value = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        out.append(f"{key}={value}")
+    return " ".join(out)
+
+
+def report(**fields):
+    """One line to the journal and, where REPORT_TO_FILE says, now or on a later run, to Loki."""
+    line = logfmt(fields)
+    print(line, flush=True)
+    if not read_state(REPORT_TO_FILE):
+        return
+    os.makedirs(STATE, exist_ok=True)
+    with open(UNSENT_FILE, "a") as f:
+        f.write(json.dumps([str(time.time_ns()), line]) + "\n")
+
+
+def send_reports():
+    report_to = read_state(REPORT_TO_FILE)
+    if not report_to:
+        return
+    try:
+        with open(UNSENT_FILE) as f:
+            values = [json.loads(line) for line in f if line.strip()]
+    except OSError:
+        return
+    if not values:
+        return
+    values = values[-UNSENT_MAX:]
+    stream = {"job": "desktop-update", "app": "porthole", "host": socket.gethostname()}
+    body = json.dumps({"streams": [{"stream": stream, "values": values}]}).encode()
+    request = urllib.request.Request(f"{report_to.rstrip('/')}/loki/api/v1/push", data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(request, timeout=10).close()
+    except (OSError, urllib.error.URLError) as e:
+        print(f"{report_to} not reachable ({e}); {len(values)} report(s) kept for later", file=sys.stderr)
+        with open(UNSENT_FILE, "w") as f:
+            f.writelines(json.dumps(v) + "\n" for v in values)
+        return
+    os.remove(UNSENT_FILE)
+
+
+def github(url, token, accept="application/vnd.github+json"):
+    headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "porthole-update"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
+        return response.read()
+
+
+def latest_tag():
+    """The latest release's tag, from where the website's "latest" link leads."""
+    request = urllib.request.Request(f"https://github.com/{REPO}/releases/latest", method="HEAD",
+                                     headers={"User-Agent": "porthole-update"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.geturl().rstrip("/").rsplit("/", 1)[-1]
+
+
+def latest_release(token, current):
+    """The latest release, as GitHub's API has it; only its tag when that's `current`."""
+    # Without a token GitHub allows an address 60 API calls an hour, so the API is asked only for what's new.
+    if not token and latest_tag() == current:
+        return {"tag_name": current}
+    return json.loads(github(f"https://api.github.com/repos/{REPO}/releases/latest", token))
+
+
+def read_state(path):
+    try:
+        with open(path) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def write_state(path, value):
+    os.makedirs(STATE, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(value + "\n")
+
+
+def check_libraries(binary):
+    """The new binary's shared libraries all resolve here (a release built against a newer glibc wouldn't)."""
+    out = subprocess.run(["ldd", binary], capture_output=True, text=True)
+    missing = [line.split()[0] for line in out.stdout.splitlines() if "not found" in line]
+    if out.returncode != 0 or missing:
+        raise Failed(f"libraries not found: {' '.join(missing) or out.stderr.strip()}")
+
+
+def place(source, target):
+    """Copy next to the target, then rename over it: a running agent keeps its old file until it restarts."""
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp = f"{target}.new"
+    shutil.copy2(source, tmp)
+    os.replace(tmp, target)
+
+
+# Where each file in the window's tarball (porthole-gtk/) goes.
+GUI_PLACES = {
+    "bin/porthole-gtk": os.path.join(HOME, ".local", "bin", "porthole-gtk"),
+    "share/applications/com.burtsresidence.Porthole.desktop": os.path.join(DATA, "applications", "com.burtsresidence.Porthole.desktop"),
+    "share/icons/hicolor/scalable/apps/com.burtsresidence.Porthole.svg": os.path.join(
+        DATA, "icons", "hicolor", "scalable", "apps", "com.burtsresidence.Porthole.svg"),
+}
+
+
+def fetch(assets, name, token, tmp, top, places, binary):
+    """A release asset downloaded, its checksum and its binary's libraries checked, unpacked under tmp/top."""
+    if name not in assets or f"{name}.sha256" not in assets:
+        raise Failed(f"release has no {name} and .sha256")
+    octet = "application/octet-stream"
+    tarball = github(assets[name]["url"], token, octet)
+    expected = github(assets[f"{name}.sha256"]["url"], token, octet).decode().split()[0]
+    if hashlib.sha256(tarball).hexdigest() != expected:
+        raise Failed(f"checksum mismatch ({name})")
+    path = os.path.join(tmp, name)
+    with open(path, "wb") as f:
+        f.write(tarball)
+    with tarfile.open(path) as tar:
+        tar.extractall(tmp, filter="data")
+    root = os.path.join(tmp, top)
+    for file in places:
+        if not os.path.isfile(os.path.join(root, file)):
+            raise Failed(f"tarball has no {top}/{file}")
+    check_libraries(os.path.join(root, binary))
+    return root
+
+
+def install(release, token):
+    version = release["tag_name"]
+    assets = {a["name"]: a for a in release.get("assets", [])}
+    with_gui = os.path.exists(WITH_GUI_FILE)
+    with tempfile.TemporaryDirectory(prefix="porthole-update-") as tmp:
+        # Everything is checked before anything is placed, so a failing window doesn't leave half a release.
+        root = fetch(assets, ASSET, token, tmp, "porthole", PLACES, "bin/porthole")
+        gui = fetch(assets, GUI_ASSET, token, tmp, "porthole-gtk", GUI_PLACES, "bin/porthole-gtk") if with_gui else None
+        for name, target in PLACES.items():
+            place(os.path.join(root, name), target)
+        if gui:
+            for name, target in GUI_PLACES.items():
+                place(os.path.join(gui, name), target)
+    os.chmod(PLACES["share/porthole/porthole-update"], 0o755)
+    if with_gui:
+        # The desktop entry runs the installed binary by its path, so ~/.local/bin needn't be on PATH.
+        desktop = GUI_PLACES["share/applications/com.burtsresidence.Porthole.desktop"]
+        with open(desktop) as f:
+            text = f.read().replace("Exec=porthole-gtk ", f"Exec={GUI_PLACES['bin/porthole-gtk']} ")
+        with open(desktop, "w") as f:
+            f.write(text)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    # The agent picks up the new binary; try-restart leaves a stopped or disabled agent alone. An open window
+    # keeps its old binary until it's reopened.
+    subprocess.run(["systemctl", "--user", "try-restart", "porthole.service"], check=False)
+    write_state(INSTALLED_FILE, version)
+    return version
+
+
+def main():
+    try:
+        with open(TOKEN_FILE) as f:
+            token = f.read().strip()
+    except OSError:
+        token = ""
+    current = read_state(INSTALLED_FILE)
+    try:
+        try:
+            release = latest_release(token, current)
+        except urllib.error.HTTPError as e:
+            if not token or e.code != 401:
+                raise
+            # An expired or revoked token, which a public repository doesn't need.
+            try:
+                release = latest_release("", current)
+            except urllib.error.HTTPError:
+                raise e from None
+            print(f"GitHub refused the token in {TOKEN_FILE}; going on without it", file=sys.stderr)
+            token = ""
+    except urllib.error.HTTPError as e:
+        if e.code == 429 or e.headers.get("x-ratelimit-remaining") == "0":
+            print("GitHub's hourly limit is used up; trying again later", file=sys.stderr)
+            send_reports()
+            return 0
+        # No release can be installed until this is put right, so say so once.
+        if e.code in (401, 403, 404) and read_state(FAILED_FILE) != f"github-{e.code}":
+            reason = f"GitHub refused the token ({e.code}); replace {TOKEN_FILE}" if token else \
+                f"GitHub answered {e.code} for {REPO}'s latest release"
+            report(event="failed", version=current, reason=reason)
+            write_state(FAILED_FILE, f"github-{e.code}")
+        else:
+            print(f"GitHub answered {e.code} for the latest release", file=sys.stderr)
+        send_reports()
+        return 1
+    except (OSError, urllib.error.URLError, ValueError) as e:
+        print(f"couldn't ask GitHub for the latest release: {e}", file=sys.stderr)
+        send_reports()
+        return 0  # offline is normal for a laptop; the next run tries again
+    version = release["tag_name"]
+    # The release's title, <version>+<commit>.
+    name = release.get("name") or version
+    if version == current:
+        report(event="checked", version=current)
+    else:
+        try:
+            install(release, token)
+            report(event="installed", version=version, commit=version.removeprefix("build-"),
+                   previous=current or "none", release=name)
+        except (Failed, OSError, urllib.error.URLError, tarfile.TarError) as e:
+            # Tried again every run, but reported once per release.
+            if read_state(FAILED_FILE) != version:
+                report(event="failed", version=version, commit=version.removeprefix("build-"), release=name,
+                       reason=str(e))
+                write_state(FAILED_FILE, version)
+            else:
+                print(f"{version} still won't install: {e}", file=sys.stderr)
+                report(event="checked", version=current)
+    send_reports()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

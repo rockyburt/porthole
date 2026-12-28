@@ -1,0 +1,5 @@
+# The Rust release Porthole builds with, here and in CI. Bump both together.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

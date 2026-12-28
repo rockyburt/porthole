@@ -1,0 +1,21 @@
+[package]
+name = "porthole-sensors"
+description = "Porthole's sensors: what this machine reports to Home Assistant"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+zbus = { workspace = true, features = ["service"] }
+
+[lints]
+workspace = true

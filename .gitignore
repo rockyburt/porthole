@@ -1,0 +1,16 @@
+# Build output
+target/
+dist/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Python bytecode (deploy/porthole-update is Python)
+__pycache__/
+*.pyc

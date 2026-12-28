@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Porthole
+GenericName=Home Assistant
+Comment=Home Assistant for this computer
+Exec=porthole-gtk %U
+Icon=com.burtsresidence.Porthole
+Terminal=false
+Categories=Utility;Network;
+Keywords=Home Assistant;HA;smart home;
+StartupNotify=true
+StartupWMClass=porthole-gtk
+DBusActivatable=false

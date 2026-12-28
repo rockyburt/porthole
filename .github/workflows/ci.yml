@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Only the release job may write, and only releases (its own permissions).
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+# Every action is pinned to a commit, as a tag can be moved. To update one, take the commit of its new release.
+jobs:
+  # The agent links no system libraries, so any Ubuntu will do. Every job is pinned to 24.04 so ubuntu-latest
+  # moving to 26.04 changes nothing by surprise.
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # The release in rust-toolchain.toml, with rustfmt and clippy.
+      - run: rustup toolchain install
+      # Only main saves: a pull request's cache would serve that pull request alone.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The sensors' D-Bus tests run fake services on a private dbus-daemon.
+      - name: dbus-daemon
+        run: command -v dbus-daemon || { sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus-daemon; }
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Deploy scripts parse
+        run: |
+          bash -n deploy/install.sh deploy/package.sh scripts/check-version.sh
+          python3 -I -m py_compile deploy/porthole-update deploy/test_porthole_update.py
+
+  # Every pull request raises the workspace version in Cargo.toml (minor for a feature, patch for a fix or
+  # chore): against the pull request's base, and on main against the commit before.
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 2
+      - if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          scripts/check-version.sh "origin/${{ github.base_ref }}"
+      - if: github.event_name == 'push'
+        run: scripts/check-version.sh HEAD^
+
+  # The window (porthole-gtk: clippy and tests), then release builds of the agent and the window packed as
+  # porthole-update installs them (deploy/package.sh), and the updater tested against that very agent tarball.
+  # Built on Ubuntu 24.04, so glibc, GTK 4.14, libadwaita 1.5 and WebKitGTK 6.0 are old enough for every
+  # machine Porthole runs on. Runs on pull requests too, so a broken package shows before the merge; only
+  # main's is published. On the ubuntu-24.04 runner itself, not an ubuntu:24.04 container: same release, and
+  # the container's DNS kept failing to resolve archive.ubuntu.com (2026-11-11).
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GTK_PACKAGES: pkg-config libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev
+    steps:
+      # The GTK dev packages' .debs (62 MB) are cached, keyed on the runner image and the package list: the
+      # runner's mirror is slow (about 740 kB/s) and on 2026-11-11 hung apt for 10 minutes. A hit installs
+      # from the cache with no network at all; a new image (weekly, with its own updates) downloads afresh,
+      # with timeouts and retries so a dead mirror fails in minutes.
+      # ImageOS and ImageVersion are the runner's shell variables, not the workflow's env, so read them here.
+      - name: Runner image
+        id: image
+        run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - name: Cache GTK packages
+        id: debs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/debs
+          key: debs-${{ steps.image.outputs.version }}-${{ env.GTK_PACKAGES }}
+      - name: Download GTK packages
+        if: steps.debs.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/debs/partial
+          apt=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt[@]}" update
+          # shellcheck disable=SC2086 # the list splits into packages
+          sudo apt-get "${apt[@]}" install -y --no-install-recommends --download-only \
+            -o Dir::Cache::Archives="$HOME/debs" $GTK_PACKAGES
+          # apt (as root) leaves a lock behind that actions/cache can't read, which fails the save.
+          sudo rm -rf ~/debs/partial ~/debs/lock
+      - name: Install GTK packages
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ~/debs/*.deb
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --locked -p porthole-gtk --all-targets -- -D warnings
+      - run: cargo test --locked -p porthole-gtk
+      - run: cargo build --release --locked -p porthole -p porthole-gtk
+      # Writes THIRD-PARTY.txt; about.toml lists the licences it accepts. rust-cache keeps the binary.
+      - run: cargo install --locked cargo-about@0.9.3 --features cli
+      - run: deploy/package.sh dist
+      - run: test -s dist/porthole-gtk-x86_64-linux.tar.gz
+      - name: The licences are in the tarballs
+        run: |
+          for name in porthole porthole-gtk; do
+            tar -tzf "dist/$name-x86_64-linux.tar.gz" "$name/share/doc/$name/LICENSE" "$name/share/doc/$name/THIRD-PARTY.txt"
+          done
+      - run: test -s dist/INSTALL.md && tar -tzf dist/porthole-x86_64-linux.tar.gz porthole/share/porthole/install.sh
+      - run: python3 -I deploy/test_porthole_update.py dist/porthole-x86_64-linux.tar.gz
+      # The workspace version, for the release's title (the release job has no checkout).
+      - shell: bash
+        run: cargo pkgid -p porthole | sed 's/.*[#@]//' > dist/version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: porthole
+          path: dist/
+          retention-days: 3
+
+  # Publishes the package as release build-<commit>, titled <version>+<commit>. Each machine's
+  # porthole-update timer installs the latest release within 5 minutes (deploy/README.md).
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [rust, version, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: porthole
+          path: dist
+      - name: Publish
+        run: |
+          # Only main's newest commit becomes the latest release (what the machines install). Two merges close
+          # together can finish out of order, and the older one marking itself latest would roll it back.
+          head=$(gh api "repos/$GH_REPO/commits/main" -q .sha)
+          latest=$([ "$head" = "$GITHUB_SHA" ] && echo true || echo false)
+          version=$(cat dist/version)
+          [ -n "$version" ] || { echo "::error::dist/version is empty"; exit 1; }
+          # Tagged build-<commit> (porthole-update keys on it), titled <version>+<commit>.
+          gh release create "build-${GITHUB_SHA::7}" \
+            dist/porthole-x86_64-linux.tar.gz dist/porthole-x86_64-linux.tar.gz.sha256 \
+            dist/porthole-gtk-x86_64-linux.tar.gz dist/porthole-gtk-x86_64-linux.tar.gz.sha256 dist/INSTALL.md \
+            --target "$GITHUB_SHA" --title "$version+${GITHUB_SHA::7}" --generate-notes --latest="$latest"
+      - name: Keep the newest 20 releases
+        run: |
+          gh release list --limit 200 --json tagName,createdAt \
+            -q 'sort_by(.createdAt) | reverse | .[20:] | .[].tagName' \
+            | xargs -r -n1 gh release delete --yes --cleanup-tag

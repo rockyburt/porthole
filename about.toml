@@ -1,0 +1,27 @@
+# The licences of the crates built into Porthole's release binaries, for cargo-about: deploy/package.sh makes
+# THIRD-PARTY.txt with it. A crate under any other licence fails the build, so a new one is looked at first.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+targets = ["x86_64-unknown-linux-gnu"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Porthole's own crates (LICENSE).
+private = { ignore = true }
+
+# AWS-LC's LICENSE has all its authors' notices; cargo-about alone puts the standard texts instead. When
+# aws-lc-sys changes the file, package.sh prints a "checksum mismatch" warning: put its new sha256sum here.
+[aws-lc-sys.clarify]
+license = "ISC AND Apache-2.0 AND MIT AND BSD-3-Clause"
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"

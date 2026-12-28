@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- The tray's icon: the porthole's rim and the house beyond it, one colour (the shell tints it).
+       Fills only, holes by evenodd: symbolic icons are recoloured by fill. tray/icon.rs draws the same
+       shapes for IconPixmap; keep the two in step. -->
+  <path fill="#2e3436" fill-rule="evenodd"
+        d="M8 0.5A7.5 7.5 0 1 1 8 15.5A7.5 7.5 0 1 1 8 0.5ZM8 2.5A5.5 5.5 0 1 0 8 13.5A5.5 5.5 0 1 0 8 2.5Z"/>
+  <path fill="#2e3436" d="M8 3.8L11.6 7.2H10.5V11.5H8.75V9H7.25V11.5H5.5V7.2H4.4Z"/>
+</svg>

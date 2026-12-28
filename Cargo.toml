@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# The optional window (porthole-gtk) needs GTK, libadwaita and WebKitGTK; a plain `cargo build` leaves it out,
+# so the agent builds anywhere. Build it with `-p porthole-gtk`.
+default-members = ["crates/porthole-core", "crates/porthole-sensors", "crates/porthole"]
+
+[workspace.package]
+version = "0.11.0"
+edition = "2024"
+repository = "https://github.com/rockyburt/porthole"
+license = "MIT"
+
+[workspace.dependencies]
+porthole-core = { path = "crates/porthole-core" }
+porthole-sensors = { path = "crates/porthole-sensors" }
+
+anyhow = "1"
+# Tests only: a fake Home Assistant to sign in to and register with.
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+# NaCl's crypto_secretbox (XSalsa20-Poly1305), as mobile_app's PyNaCl encrypts webhooks.
+crypto_secretbox = "0.1"
+futures-util = { version = "0.3", default-features = false }
+getrandom = { version = "0.3", features = ["std"] }
+hex = "0.4"
+# The Secret Service keyring (GNOME Keyring, KWallet), pure Rust.
+oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "query"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "net", "io-util", "process", "fs"] }
+url = "2"
+# D-Bus (UPower, logind, NetworkManager, MPRIS, GNOME), the version oo7 uses.
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
+rustix = { version = "1", features = ["fs"] }
+toml = "0.9"
+toml_edit = "0.25"
+# HA's WebSocket API (the push channel), with rustls and the system's certificates as reqwest.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The window. Feature levels are the oldest releases it needs: Ubuntu 24.04's GTK 4.14, libadwaita 1.5 and
+# WebKitGTK 6.0.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+webkit6 = "0.6"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Outside tests, errors go through `?`; a panic that can't happen says why
+# with `expect("...")`. Tests may unwrap (clippy.toml).
+unwrap_used = "deny"
+
+# The release binary without its symbols: a smaller download for every machine's updater.
+[profile.release]
+strip = true

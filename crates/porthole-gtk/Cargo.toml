@@ -1,0 +1,21 @@
+[package]
+name = "porthole-gtk"
+description = "Porthole's optional window: Home Assistant's frontend, signed in through the agent"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+adw.workspace = true
+gtk.workspace = true
+webkit6.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true
